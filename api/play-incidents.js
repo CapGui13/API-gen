@@ -31,9 +31,11 @@ module.exports=async function(req,res){
             let b=req.body;
             if(typeof b==='string'){if(b.length>4000)return res.status(413).json({error:'size'});try{b=JSON.parse(b)}catch{return res.status(400).json({error:'body'})}}
             // New clients retry the same random batch token; legacy arrays remain accepted.
-            let batchId=null;
+            let batchId=req.query?.batch??null;
+            if(batchId!==null&&(typeof batchId!=='string'||!/^[a-f0-9]{32}$/.test(batchId)))return res.status(400).json({error:'batch'});
             if(b && !Array.isArray(b) && typeof b==='object'){
                 if(Object.keys(b).sort().join(',')!=='events,id'||typeof b.id!=='string'||!/^[a-f0-9]{32}$/.test(b.id))return res.status(400).json({error:'batch'});
+                if(batchId!==null&&batchId!==b.id)return res.status(400).json({error:'batch'});
                 batchId=b.id;b=b.events;
             }
             if(!Array.isArray(b)||!b.length||b.length>20)return res.status(400).json({error:'body'});
