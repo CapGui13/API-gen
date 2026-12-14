@@ -281,11 +281,11 @@ redis.call('SET', KEYS[5], providedWrite, 'EX', ttl)
 redis.call('DEL', KEYS[2])
 redis.call('DEL', KEYS[4])
 -- Analytics must never reject a valid session write.
-pcall(function()
+local archiveOK, archiveResult = pcall(function()
   if raw and not redis.call('GET','bridge-play-history:pointer:' .. ARGV[7]) then archivePlaySnapshot(ARGV[7],raw,false,true) end
-  archivePlaySnapshot(ARGV[7],payload,currentVersion == 0,currentVersion > 0)
+  return archivePlaySnapshot(ARGV[7],payload,currentVersion == 0,currentVersion > 0)
 end)
-return {1, tostring(newVersion), updatedAt, payload}
+return {1, tostring(newVersion), updatedAt, payload, archiveOK and archiveResult == 1 and 1 or 0}
 `;
 
 async function atomicWriteSession(code, state, expectedVersion, updatedAt, accessKey, hostWriteKey) {
@@ -306,6 +306,7 @@ async function atomicWriteSession(code, state, expectedVersion, updatedAt, acces
         return { conflict: true, current };
     }
     if (status !== 1) throw new Error(`Statut Redis CAS inattendu: ${status}`);
+    if (Number(result[4]) === 0) console.warn('[play-history] archive failed or skipped; session saved');
     return { conflict: false, payload: JSON.parse(result[3]) };
 }
 
@@ -325,11 +326,11 @@ local payload = '{"version":' .. tostring(newVersion)
 redis.call('SET', KEYS[1], payload, 'EX', ARGV[4])
 redis.call('EXPIRE', KEYS[2], ARGV[4])
 if redis.call('EXISTS', KEYS[3]) == 1 then redis.call('EXPIRE', KEYS[3], ARGV[4]) end
-pcall(function()
+local archiveOK, archiveResult = pcall(function()
   if not redis.call('GET','bridge-play-history:pointer:' .. ARGV[6]) then archivePlaySnapshot(ARGV[6],raw,false,true) end
-  archivePlaySnapshot(ARGV[6],payload,false,true)
+  return archivePlaySnapshot(ARGV[6],payload,false,true)
 end)
-return {1, tostring(newVersion), ARGV[2], payload}
+return {1, tostring(newVersion), ARGV[2], payload, archiveOK and archiveResult == 1 and 1 or 0}
 `;
 
 async function atomicParticipantWriteSession(code, state, expectedVersion, updatedAt, accessKey) {
@@ -344,6 +345,7 @@ async function atomicParticipantWriteSession(code, state, expectedVersion, updat
     if (status === -1) throw new Error('État de session Redis corrompu : version illisible.');
     if (status === 0) return { conflict: true, current: result[1] ? JSON.parse(result[1]) : null };
     if (status !== 1) throw new Error(`Statut Redis participant CAS inattendu: ${status}`);
+    if (Number(result[4]) === 0) console.warn('[play-history] archive failed or skipped; session saved');
     return { conflict: false, payload: JSON.parse(result[3]) };
 }
 
