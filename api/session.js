@@ -745,6 +745,76 @@ async function pusherTrigger(channel, eventName, data) {
     }
 }
 
+// Présence de navigation éphémère, hors snapshot/CAS des enchères.
+const NAVIGATION_PRESENCE_TTL = 90;
+const NAVIGATION_FRESH_MS = 45000;
+const NAVIGATION_PRESENCE_LUA = `
+local previous = redis.call('HGET', KEYS[1], ARGV[1])
+if previous then
+  local ok, old = pcall(cjson.decode, previous)
+  if ok and type(old.at) == 'number' and tonumber(ARGV[3])-old.at < 350 then
+    return redis.call('HGETALL', KEYS[1])
+  end
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+local rows = redis.call('HGETALL', KEYS[1])
+local fresh = {}
+for i=1,#rows,2 do
+  local ok, row = pcall(cjson.decode, rows[i+1])
+  if ok and type(row.at) == 'number' and tonumber(ARGV[3])-row.at <= tonumber(ARGV[4]) then
+    table.insert(fresh, rows[i])
+    table.insert(fresh, rows[i+1])
+  else
+    redis.call('HDEL', KEYS[1], rows[i])
+  end
+end
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return fresh
+`;
+async function exchangeNavigationPresence(req,res,body) {
+    const code = normalizeCode(body.code);
+    if (!validCode(code) || !Number.isInteger(body.boardIndex) || body.boardIndex < 0) {
+        res.status(400).json({error:'navigation-invalid'}); return;
+    }
+    let actorId;
+    if (requestHostWriteKey(req)) {
+        if (!await authorizeHostWriteRequest(req,res,code)) return;
+        actorId = 'host';
+    } else {
+        const actor = await authorizeParticipantWrite(req,res,code);
+        if (!actor) return;
+        actorId = actor.participantId;
+    }
+    const raw = await redisCommand(['GET',keyFor(code)]);
+    const state = raw && JSON.parse(raw).state;
+    if (!state || state.deferredRoomMode !== true || !Array.isArray(state.deals) || body.boardIndex >= state.deals.length) {
+        res.status(404).json({error:'navigation-unavailable'}); return;
+    }
+    const seated = new Set(SEATS.map(seat => state.seatAssignment && state.seatAssignment[seat]).filter(id => id && id !== SEAT_PENDING));
+    if (actorId === 'host' && !seated.has('host') && seated.has(state.roomCreatorToken)) actorId = state.roomCreatorToken;
+    if (!seated.has(actorId)) { res.status(403).json({error:'navigation-seat-required'}); return; }
+    const following = typeof body.following === 'string' && body.following !== actorId && seated.has(body.following) ? body.following : null;
+    const at = Date.now();
+    // Une rotation de capacité isole automatiquement les positions de l'ancienne salle.
+    const scope = crypto.createHash('sha256').update(requestAccessKey(req)).digest('hex').slice(0,32);
+    const key = 'bridge-navigation:' + code + ':' + scope;
+    const rows = await redisCommand(['EVAL',NAVIGATION_PRESENCE_LUA,'1',key,actorId,
+        JSON.stringify({boardIndex:body.boardIndex,following,at}),String(at),String(NAVIGATION_FRESH_MS),String(NAVIGATION_PRESENCE_TTL)]);
+    const positions = [];
+    for(let i=0; Array.isArray(rows) && i+1<rows.length; i+=2) {
+        const id=String(rows[i]);
+        if (!seated.has(id) || id===actorId) continue;
+        try {
+            const row=JSON.parse(rows[i+1]);
+            if (Number.isInteger(row.boardIndex) && row.boardIndex>=0 && row.boardIndex<state.deals.length &&
+                Number.isFinite(row.at) && at-row.at<=NAVIGATION_FRESH_MS) {
+                positions.push({id,boardIndex:row.boardIndex,following:row.following||null,ageMs:Math.max(0,at-row.at)});
+            }
+        } catch (_) {}
+    }
+    res.status(200).json({positions});
+}
+
 module.exports = async (req, res) => {
     if (!applyCors(req, res)) {
         res.status(403).json({ error: 'origin-not-allowed' });
@@ -763,6 +833,11 @@ module.exports = async (req, res) => {
         let body = req.body;
         if (typeof body === 'string') {
             try { body = JSON.parse(body); } catch (e) { body = {}; }
+        }
+        if (body && body.action === 'navigation-presence') {
+            try { await exchangeNavigationPresence(req,res,body); }
+            catch (e) { console.warn('[session] navigation presence:', String(e && e.message || e)); res.status(503).json({error:'navigation-unavailable'}); }
+            return;
         }
         if (body && body.action === 'reserve-code') {
             try {
