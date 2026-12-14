@@ -3,12 +3,15 @@ const KINDS=['peerjs','signaling','webrtc','turn','pusher','save','cloud','loadi
 const REASONS=['timeout','error','http-error','unavailable','interrupted','fallback'];
 const valid=(s,list)=>typeof s==='string'&&list.includes(s);
 const LUA=[
+'if #KEYS == 3 and redis.call("EXISTS",KEYS[3]) == 1 then return 2 end',
 'local n=tonumber(redis.call("GET",KEYS[1]) or "0")',
 'local total=0; for i=2,#ARGV,2 do total=total+tonumber(ARGV[i]) end',
 'if n+total>2000 then return 0 end',
 'redis.call("INCRBY",KEYS[1],total); redis.call("EXPIRE",KEYS[1],7200)',
 'for i=1,#ARGV,2 do redis.call("HINCRBY",KEYS[2],ARGV[i],ARGV[i+1]) end',
-'redis.call("EXPIRE",KEYS[2],2678400); return 1'
+'redis.call("EXPIRE",KEYS[2],2678400)',
+'if #KEYS == 3 then redis.call("SET",KEYS[3],"1","EX",172800) end',
+'return 1'
 ].join('\n');
 async function redis(cmd){
     const r=await fetch(process.env.UPSTASH_REDIS_REST_URL,{method:'POST',headers:{Authorization:'Bearer '+process.env.UPSTASH_REDIS_REST_TOKEN,'Content-Type':'application/json'},body:JSON.stringify(cmd),signal:AbortSignal.timeout(6000)});
@@ -27,11 +30,18 @@ module.exports=async function(req,res){
         if(req.method==='POST'){
             let b=req.body;
             if(typeof b==='string'){if(b.length>4000)return res.status(413).json({error:'size'});try{b=JSON.parse(b)}catch{return res.status(400).json({error:'body'})}}
+            // New clients retry the same random batch token; legacy arrays remain accepted.
+            let batchId=null;
+            if(b && !Array.isArray(b) && typeof b==='object'){
+                if(Object.keys(b).sort().join(',')!=='events,id'||typeof b.id!=='string'||!/^[a-f0-9]{32}$/.test(b.id))return res.status(400).json({error:'batch'});
+                batchId=b.id;b=b.events;
+            }
             if(!Array.isArray(b)||!b.length||b.length>20)return res.status(400).json({error:'body'});
             if(b.some(e=>!e||Object.keys(e).sort().join(',')!=='kind,reason'||!valid(e.kind,KINDS)||!valid(e.reason,REASONS)))return res.status(400).json({error:'event'});
             const counts=new Map();for(const e of b){const f=hour+':'+e.kind+':'+e.reason;counts.set(f,(counts.get(f)||0)+1)}
-            const ok=await redis(['EVAL',LUA,'2','play-incidents:limit:'+hour,'play-incidents:day:'+day,...[...counts].flatMap(([k,v])=>[k,String(v)])]);
-            return res.status(ok?200:429).json({ok:!!ok});
+            const keys=['play-incidents:limit:'+hour,'play-incidents:day:'+day];if(batchId)keys.push('play-incidents:batch:'+batchId);
+            const ok=await redis(['EVAL',LUA,String(keys.length),...keys,...[...counts].flatMap(([k,v])=>[k,String(v)])]);
+            return res.status(ok?200:429).json({ok:!!ok,duplicate:ok===2});
         }
         if(req.method!=='GET')return res.status(405).json({error:'method'});
         const days=Number(req.query.days||7);if(![1,7,30].includes(days))return res.status(400).json({error:'days'});
