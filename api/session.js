@@ -29,6 +29,7 @@
 
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('util');
+const { ARCHIVE_LUA } = require('../lib/play-history');
 const { advanceRobotAuction, isRobotSeat } = require('../lib/pons-server');
 
 const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL;
@@ -232,7 +233,7 @@ async function authorizeReadRequest(req, res, code) {
 // Le PUT complet est réservé au host courant. Deux secrets distincts sont requis :
 // la capacité de lecture de salle ET une capacité d'écriture host qui n'est jamais
 // transmise aux invités. Les deux réservations sont promues atomiquement au premier PUT.
-const SESSION_CAS_LUA = `
+const SESSION_CAS_LUA = ARCHIVE_LUA + `\n
 local raw = redis.call('GET', KEYS[1])
 local durableAccess = redis.call('GET', KEYS[3])
 local reservedAccess = redis.call('GET', KEYS[2])
@@ -279,6 +280,11 @@ redis.call('SET', KEYS[3], providedAccess, 'EX', ttl)
 redis.call('SET', KEYS[5], providedWrite, 'EX', ttl)
 redis.call('DEL', KEYS[2])
 redis.call('DEL', KEYS[4])
+-- Analytics must never reject a valid session write.
+pcall(function()
+  if raw and not redis.call('GET','bridge-play-history:pointer:' .. ARGV[7]) then archivePlaySnapshot(ARGV[7],raw,false,true) end
+  archivePlaySnapshot(ARGV[7],payload,currentVersion == 0,currentVersion > 0)
+end)
 return {1, tostring(newVersion), updatedAt, payload}
 `;
 
@@ -287,7 +293,7 @@ async function atomicWriteSession(code, state, expectedVersion, updatedAt, acces
     const result = await redisCommand([
         'EVAL', SESSION_CAS_LUA, '5', keyFor(code), reservationKeyFor(code), accessKeyFor(code),
         writeReservationKeyFor(code), hostWriteKeyFor(code),
-        String(expectedVersion), String(updatedAt), stateJson, String(TTL_SECONDS), accessKey, hostWriteKey
+        String(expectedVersion), String(updatedAt), stateJson, String(TTL_SECONDS), accessKey, hostWriteKey, code
     ]);
     if (!Array.isArray(result) || result.length === 0) throw new Error('Réponse Redis CAS invalide.');
     const status = Number(result[0]);
@@ -305,7 +311,7 @@ async function atomicWriteSession(code, state, expectedVersion, updatedAt, acces
 
 // Écriture restreinte d'un participant authentifié. Le serveur construit lui-même le
 // prochain snapshot ; ce script ne fait ensuite que le CAS version + capacité de salle.
-const PARTICIPANT_CAS_LUA = `
+const PARTICIPANT_CAS_LUA = ARCHIVE_LUA + `\n
 local raw = redis.call('GET', KEYS[1])
 local durableAccess = redis.call('GET', KEYS[2])
 if not durableAccess or durableAccess ~= ARGV[5] then return {-2, raw or ''} end
@@ -319,13 +325,17 @@ local payload = '{"version":' .. tostring(newVersion)
 redis.call('SET', KEYS[1], payload, 'EX', ARGV[4])
 redis.call('EXPIRE', KEYS[2], ARGV[4])
 if redis.call('EXISTS', KEYS[3]) == 1 then redis.call('EXPIRE', KEYS[3], ARGV[4]) end
+pcall(function()
+  if not redis.call('GET','bridge-play-history:pointer:' .. ARGV[6]) then archivePlaySnapshot(ARGV[6],raw,false,true) end
+  archivePlaySnapshot(ARGV[6],payload,false,true)
+end)
 return {1, tostring(newVersion), ARGV[2], payload}
 `;
 
 async function atomicParticipantWriteSession(code, state, expectedVersion, updatedAt, accessKey) {
     const result = await redisCommand([
         'EVAL', PARTICIPANT_CAS_LUA, '3', keyFor(code), accessKeyFor(code), hostWriteKeyFor(code),
-        String(expectedVersion), String(updatedAt), JSON.stringify(state), String(TTL_SECONDS), accessKey
+        String(expectedVersion), String(updatedAt), JSON.stringify(state), String(TTL_SECONDS), accessKey, code
     ]);
     if (!Array.isArray(result) || result.length === 0) throw new Error('Réponse Redis participant CAS invalide.');
     const status = Number(result[0]);
