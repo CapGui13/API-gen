@@ -115,7 +115,12 @@ module.exports = async function playAdmin(req, res) {
         const time = new Intl.DateTimeFormat('fr-FR', { timeZone: 'Europe/Paris', timeStyle: 'medium' }).format(new Date());
         const summary = codes.length === 0 ? 'Aucune salle connectée détectée.' :
             codes.length === 1 ? '1 salle connectée.' : `${codes.length} salles connectées.`;
-        const cards = codes.map((code, i) => `<article><h2>Salle ${code}</h2><p>${details[i] ?? 'Détails indisponibles.'}</p></article>`).join('');
+        const cards = codes.map((code, i) => {
+            const join = /^\d{4}$/.test(code)
+                ? `<a href="https://capgui13.github.io/play/?room=${code}" target="_blank" rel="noopener noreferrer" aria-label="Entrer dans la salle ${code}">Entrer dans la salle</a>`
+                : '';
+            return `<article><h2>Salle ${code}</h2><p>${details[i] ?? 'Détails indisponibles.'}</p>${join}</article>`;
+        }).join('');
         return res.status(200).send(page(`<p>${summary} Relevé à ${time} (Paris).</p>${cards}
 <small>Une salle apparaît dès qu’un appareil est connecté au relais temps réel. Les sièges et la donne proviennent de la dernière sauvegarde de la table.</small>`));
     } catch {
