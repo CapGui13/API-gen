@@ -117,9 +117,14 @@ local nowMs = tonumber(ARGV[1])
 local nowIso = ARGV[2]
 local workerId = ARGV[3]
 local ttl = tonumber(ARGV[4])
-for i = 1, 64 do
+local scan = math.min(64, tonumber(redis.call('LLEN', queueKey) or 0))
+for i = 1, scan do
   local jobKey = redis.call('LPOP', queueKey)
   if not jobKey then return nil end
+  -- A sharded descriptor belongs to the newer worker. Preserve it in the same queue.
+  if string.find(jobKey, '::', 1, true) then
+    redis.call('RPUSH', queueKey, jobKey)
+  else
   local raw = redis.call('GET', jobKey)
   if raw then
     local ok, rec = pcall(cjson.decode, raw)
@@ -136,6 +141,7 @@ for i = 1, 64 do
         return {jobKey, cjson.encode(rec)}
       end
     end
+  end
   end
 end
 return nil
