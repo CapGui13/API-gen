@@ -29,6 +29,8 @@ const PRIORITY_JOB_TTL_SECONDS = 6 * 60 * 60;
 const PRIORITY_MAX_DEALS = 40;
 const PRIORITY_DISPATCH_LOCK_KEY = 'bridge-deal-pool:v3:priority:dispatch-lock';
 const PRIORITY_DISPATCH_LOCK_SECONDS = 45;
+// Queue holds sharded descriptors, not just jobs. This is an admission watermark.
+const PRIORITY_QUEUE_ADMISSION_LIMIT = 8000;
 
 const DEFAULT_ALLOWED_ORIGINS = ['https://capgui13.github.io'];
 const EXTRA_ALLOWED_ORIGINS = String(process.env.BRIDGE_ALLOWED_ORIGINS || '')
@@ -92,9 +94,8 @@ return 1
 `;
 
 async function applyRateLimit(req, action, cost = 1) {
-    const lightweight = action === 'replenish' || action === 'status' || action === 'precompute-status';
-    const clientLimit = lightweight ? 120 : 120;
-    const globalLimit = lightweight ? 3000 : 3000;
+    const clientLimit = 120;
+    const globalLimit = 3000;
     return Number(await redisCommand([
         'EVAL', RATE_LUA, '2',
         `bridge-deal-pool-rate:v3:${action}:client:${rateSubject(req)}`,
@@ -264,68 +265,107 @@ function priorityJobKey(id) {
 }
 
 const PRIORITY_ENQUEUE_LUA = `
-local jobKey = KEYS[1]
-local queueKey = KEYS[2]
-local existing = redis.call('GET', jobKey)
-if existing then
-  local ok, rec = pcall(cjson.decode, existing)
-  if ok then
-    local status = tostring(rec['status'] or '')
+local queueKey = KEYS[1]
+local incoming = cjson.decode(ARGV[1])
+local nowMs = tonumber(ARGV[2])
+local limit = tonumber(ARGV[5])
+local function canonical(ranks)
+  local chars = {}
+  for i = 1, #ranks do chars[i] = string.sub(ranks, i, i) end
+  table.sort(chars)
+  return table.concat(chars)
+end
+local function sameHands(a,b)
+  if type(a) ~= 'table' or type(b) ~= 'table' then return false end
+  for _, seat in ipairs({'N','E','S','W'}) do
+    if type(a[seat]) ~= 'table' or type(b[seat]) ~= 'table' then return false end
+    for _, suit in ipairs({'S','H','D','C'}) do
+      local x,y = a[seat][suit],b[seat][suit]
+      if type(x) ~= 'string' or type(y) ~= 'string' or canonical(x) ~= canonical(y) then return false end
+    end
+  end
+  return true
+end
+local writes = {}
+local accepted = {}
+-- Preflight the complete batch before changing any Redis key.
+for i, job in ipairs(incoming) do
+  local jobKey = KEYS[i + 1]
+  local existing = redis.call('GET', jobKey)
+  local status = 'queued'
+  if existing then
+    local ok, rec = pcall(cjson.decode, existing)
+    if not ok or type(rec) ~= 'table' or not sameHands(rec['hands'], job['hands']) then
+      return cjson.encode({error='seed-hands-conflict'})
+    end
+    status = tostring(rec['status'] or '')
+    if status ~= 'queued' and status ~= 'processing' and status ~= 'done' and status ~= 'error' then
+      return cjson.encode({error='seed-hands-conflict'})
+    end
     local updatedMs = tonumber(rec['updatedAtMs'] or 0)
-    local nowMs = tonumber(ARGV[2])
-    if status == 'processing' and updatedMs > 0 and (nowMs - updatedMs) > 600000 then
+    if status == 'processing' and updatedMs > 0 and nowMs - updatedMs > 600000 then
       rec['status'] = 'queued'
       rec['updatedAtMs'] = nowMs
       rec['updatedAt'] = ARGV[3]
       rec['error'] = nil
-      redis.call('SET', jobKey, cjson.encode(rec), 'EX', ARGV[4])
-      redis.call('RPUSH', queueKey, jobKey)
-      return 'requeued'
+      table.insert(writes,{key=jobKey,value=cjson.encode(rec)})
+      status = 'requeued'
     end
-    return status
+  else
+    table.insert(writes,{key=jobKey,value=cjson.encode(job)})
   end
+  table.insert(accepted,{statisticalSeedId=job['statisticalSeedId'],status=status})
 end
-redis.call('SET', jobKey, ARGV[1], 'EX', ARGV[4])
-redis.call('RPUSH', queueKey, jobKey)
-return 'queued'
+if #writes > 0 and redis.call('LLEN', queueKey) + #writes > limit then
+  return cjson.encode({error='priority-backlog-full'})
+end
+-- Redis runs this script atomically: no competing admission can slip between
+-- the watermark check and these writes. Existing jobs are not counted twice.
+for _, row in ipairs(writes) do
+  redis.call('SET', row.key, row.value, 'EX', ARGV[4])
+  redis.call('RPUSH', queueKey, row.key)
+end
+return cjson.encode({accepted=accepted})
 `;
 
 async function enqueuePriorityDeals(rawDeals) {
-    const list = Array.isArray(rawDeals) ? rawDeals.slice(0, PRIORITY_MAX_DEALS) : [];
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const accepted = [];
-    for (const raw of list) {
+    const jobs = new Map();
+    const fingerprint = hands => JSON.stringify(SEATS.map(seat => SUITS.map(suit => [...hands[seat][suit]].sort().join(''))));
+    for (const raw of rawDeals) {
         const statisticalSeedId = sanitizeStatisticalSeedId(raw && raw.statisticalSeedId);
         const hands = sanitizeHands(raw && raw.hands);
-        if (!statisticalSeedId || !hands) continue;
-        const job = {
-            statisticalSeedId,
-            hands,
-            status: 'queued',
-            sampleCount: 0,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            updatedAtMs: nowMs
-        };
-        const state = String(await redisCommand([
-            'EVAL', PRIORITY_ENQUEUE_LUA, '2', priorityJobKey(statisticalSeedId), PRIORITY_QUEUE_KEY,
-            JSON.stringify(job), String(nowMs), nowIso, String(PRIORITY_JOB_TTL_SECONDS)
-        ]) || '');
-        accepted.push({ statisticalSeedId, status: state || 'queued' });
+        if (!statisticalSeedId || !hands) return { error: 'invalid-deal' };
+        const prior = jobs.get(statisticalSeedId);
+        if (prior) {
+            if (fingerprint(prior.hands) !== fingerprint(hands)) return { error: 'seed-hands-conflict' };
+            continue;
+        }
+        jobs.set(statisticalSeedId, {
+            statisticalSeedId, hands, status: 'queued', sampleCount: 0,
+            createdAt: nowIso, updatedAt: nowIso, updatedAtMs: nowMs
+        });
     }
-    return accepted;
+    const list = [...jobs.values()];
+    return JSON.parse(String(await redisCommand([
+        'EVAL', PRIORITY_ENQUEUE_LUA, String(list.length + 1), PRIORITY_QUEUE_KEY,
+        ...list.map(job => priorityJobKey(job.statisticalSeedId)),
+        JSON.stringify(list), String(nowMs), nowIso, String(PRIORITY_JOB_TTL_SECONDS), String(PRIORITY_QUEUE_ADMISSION_LIMIT)
+    ])));
 }
 
 async function maybeDispatchPriorityWorkflow() {
     const token = String(process.env.BRIDGE_GITHUB_ACTIONS_TOKEN || process.env.GITHUB_ACTIONS_TOKEN || '').trim();
     if (!token) return { attempted: false, dispatched: false, reason: 'token-absent' };
+    const owner = crypto.randomBytes(8).toString('hex');
     const lock = await redisCommand([
-        'SET', PRIORITY_DISPATCH_LOCK_KEY, crypto.randomBytes(8).toString('hex'),
+        'SET', PRIORITY_DISPATCH_LOCK_KEY, owner,
         'NX', 'EX', String(PRIORITY_DISPATCH_LOCK_SECONDS)
     ]);
     if (!lock) return { attempted: false, dispatched: false, reason: 'debounced' };
 
+    const release = () => redisCommand(['EVAL', "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0", '1', PRIORITY_DISPATCH_LOCK_KEY, owner]).catch(() => {});
     const repo = String(process.env.BRIDGE_GITHUB_REPOSITORY || 'CapGui13/API-gen').trim();
     const workflow = String(process.env.BRIDGE_GITHUB_PRIORITY_WORKFLOW || 'priority-deal-precompute.yml').trim();
     const ref = String(process.env.BRIDGE_GITHUB_REF || 'main').trim();
@@ -339,15 +379,16 @@ async function maybeDispatchPriorityWorkflow() {
                 'Content-Type': 'application/json',
                 'User-Agent': 'PLAY-deal-pool'
             },
-            body: JSON.stringify({ ref })
+            body: JSON.stringify({ ref }),
+            signal: AbortSignal.timeout(10000)
         });
         if (!resp.ok) {
-            await redisCommand(['DEL', PRIORITY_DISPATCH_LOCK_KEY]).catch(() => {});
+            await release();
             return { attempted: true, dispatched: false, reason: `github-http-${resp.status}` };
         }
         return { attempted: true, dispatched: true };
     } catch (err) {
-        await redisCommand(['DEL', PRIORITY_DISPATCH_LOCK_KEY]).catch(() => {});
+        await release();
         return { attempted: true, dispatched: false, reason: (err && err.message) || String(err) };
     }
 }
@@ -419,7 +460,10 @@ module.exports = async function handler(req, res) {
     }
 
     try {
-        const rate = await applyRateLimit(req, action, 1);
+        // Charge submitted deals rather than requests; status polling retains request-based budget.
+        const submitted = Array.isArray(req.body?.deals) ? req.body.deals.length : 0;
+        const cost = action === 'enqueue-precompute' ? Math.max(1, Math.min(PRIORITY_MAX_DEALS, submitted)) : 1;
+        const rate = await applyRateLimit(req, action, cost);
         if (rate < 0) {
             res.setHeader('Retry-After', '60');
             res.status(429).json({ error: 'deal-pool-rate-limited' });
@@ -432,15 +476,22 @@ module.exports = async function handler(req, res) {
                 res.status(400).json({ error: `deals doit contenir entre 1 et ${PRIORITY_MAX_DEALS} donnes` });
                 return;
             }
-            const accepted = await enqueuePriorityDeals(rawDeals);
-            if (!accepted.length) {
-                res.status(400).json({ error: 'aucune donne prioritaire valide' });
+            const admission = await enqueuePriorityDeals(rawDeals);
+            if (admission.error) {
+                const status = admission.error === 'priority-backlog-full' ? 429 : admission.error === 'seed-hands-conflict' ? 409 : 400;
+                if (status === 429) res.setHeader('Retry-After','60');
+                res.status(status).json({ error: admission.error });
                 return;
             }
+            const { accepted } = admission;
+            if (!Array.isArray(accepted) || !accepted.length) throw Error('invalid-priority-admission');
             // Déclenchement best-effort : l'absence/erreur de token GitHub ne doit jamais
             // empêcher PLAY de continuer. La donne reste en file Redis et le calcul local
             // du navigateur reste le filet de sécurité.
-            const dispatch = await maybeDispatchPriorityWorkflow();
+            // A completed or active processing duplicate cannot trigger a new workflow.
+            // A queued duplicate may recover a failed/missed dispatch; shared lock bounds retries.
+            const pending = accepted.some(row => row.status === 'queued' || row.status === 'requeued');
+            const dispatch = pending ? await maybeDispatchPriorityWorkflow() : { attempted: false, dispatched: false, reason: 'no-pending-work' };
             res.status(202).json({ ok: true, accepted, dispatch });
             return;
         }
