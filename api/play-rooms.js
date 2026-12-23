@@ -51,7 +51,7 @@ function roomInfo(code, raw, access, includeBoard) {
             Number.isSafeInteger(deal?.board) ? 'Donne ' + deal.board : '', ...seated].filter(Boolean).join(' · ')
             : 'En attente des détails de partie.'
     };
-    if (includeBoard && !direct) {
+    if (includeBoard && state?.deferredRoomMode === true) {
         info.board = deal ? {
             dealer: seats.some(([seat]) => seat === deal.dealer) ? deal.dealer : null,
             vulnerable: ['None','NS','EW','Both'].includes(deal.vulnerable) ? deal.vulnerable : null,
