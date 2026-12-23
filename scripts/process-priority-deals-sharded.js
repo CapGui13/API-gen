@@ -109,7 +109,19 @@ local ok, rec = pcall(cjson.decode, raw)
 if not ok then return nil end
 local patchOk, patch = pcall(cjson.decode, ARGV[1])
 if not patchOk then return nil end
-for k,v in pairs(patch) do rec[k] = v end
+-- Checkpoints are solved concurrently. A delayed 24-row publication must
+-- not overwrite a 48/72-row checkpoint or regress an already completed job.
+local olderCheckpoint = patch['sampleCount'] ~= nil
+  and tonumber(patch['sampleCount']) < tonumber(rec['sampleCount'] or 0)
+for k,v in pairs(patch) do
+  if not (olderCheckpoint and (k == 'sampleCount' or k == 'precomputedStatV1' or k == 'precomputeMs')) then
+    if not (k == 'status' and rec['status'] == 'done' and v ~= 'done')
+      and not (k == 'error' and rec['status'] == 'done')
+      and not (k == 'status' and rec['status'] == 'queued' and v == 'processing') then
+      rec[k] = v
+    end
+  end
+end
 rec['updatedAtMs'] = tonumber(ARGV[2])
 rec['updatedAt'] = ARGV[3]
 redis.call('SET', KEYS[1], cjson.encode(rec), 'EX', tonumber(ARGV[4]))
@@ -129,7 +141,6 @@ async function getJob(jobKey) {
 }
 
 function samplesKey(jobKey) { return `${jobKey}:sharded:samples`; }
-function fanoutKey(jobKey) { return `${jobKey}:sharded:fanout`; }
 function claimKey(jobKey, suffix) { return `${jobKey}:sharded:claim:${suffix}`; }
 function checkpointKey(jobKey, n) { return `${jobKey}:sharded:checkpoint:${n}`; }
 function taskToken(jobKey, kind, index) { return `${jobKey}::${kind}${index == null ? '' : `:${index}`}`; }
@@ -153,28 +164,95 @@ async function releaseClaim(jobKey, suffix) {
     try { await redisCommand(['DEL', claimKey(jobKey, suffix)]); } catch (_) {}
 }
 
-async function fanoutDescriptor(jobKey, workerId) {
-    const job = await getJob(jobKey);
-    if (!job) return 0;
-    const hands = normalizeHands(job.hands);
-    const statisticalSeedId = String(job.statisticalSeedId || '').trim();
-    if (!hands || !statisticalSeedId) {
-        await patchJob(jobKey, { status: 'error', error: 'priority-job-invalide', workerId });
-        return 0;
-    }
-    const won = await redisCommand(['SET', fanoutKey(jobKey), workerId, 'NX', 'EX', String(PRIORITY_JOB_TTL_SECONDS)]);
-    if (String(won || '').toUpperCase() !== 'OK') return 0;
-    await patchJob(jobKey, {
-        status: 'processing', workerId, sampleCount: Number(job.sampleCount || 0),
-        sharded: true, shardedTaskCount: SAMPLE_COUNT + 1,
-        startedAtMs: Number(job.startedAtMs || Date.now())
-    });
-    const tasks = [taskToken(jobKey, 'dd')];
-    for (let i = 0; i < SAMPLE_COUNT; i++) tasks.push(taskToken(jobKey, 'sample', i));
-    // RPUSH en une seule commande : les descripteurs déjà présents dans la file restent
-    // devant, donc plusieurs donnes sont rapidement fan-out avant que les samples arrivent.
-    await redisCommand(['RPUSH', PRIORITY_QUEUE_KEY, ...tasks]);
-    return tasks.length;
+// Atomic pop-and-fanout. A worker killed after LPOP but before fanout used
+// to leave a raw queued job without any descriptor. Redis executes this
+// transition in one command, including a stale queued job with an old marker.
+const POP_OR_FANOUT_LUA = `
+local queueKey = KEYS[1]
+local token = redis.call('LINDEX', queueKey, 0)
+if not token then return nil end
+if string.find(token, '::', 1, true) then
+  redis.call('LPOP', queueKey)
+  return {'task', token}
+end
+local prefix = 'bridge-deal-pool:v3:priority:job:'
+local suffix = string.sub(token, #prefix + 1)
+if string.sub(token, 1, #prefix) ~= prefix or #suffix ~= 64
+  or not string.match(suffix, '^[0-9a-f]+$') then
+  redis.call('LPOP', queueKey)
+  return {'skip', token}
+end
+local raw = redis.call('GET', token)
+if not raw then
+  redis.call('LPOP', queueKey)
+  return {'skip', token}
+end
+local ok, job = pcall(cjson.decode, raw)
+if not ok or type(job) ~= 'table' or job['status'] ~= 'queued' then
+  redis.call('LPOP', queueKey)
+  return {'skip', token}
+end
+local function validHands(hands)
+  if type(hands) ~= 'table' then return false end
+  local seen = {}
+  for _, seat in ipairs({'N','E','S','W'}) do
+    if type(hands[seat]) ~= 'table' then return false end
+    local count = 0
+    for _, suit in ipairs({'S','H','D','C'}) do
+      local ranks = hands[seat][suit]
+      if type(ranks) ~= 'string' then return false end
+      ranks = string.upper(ranks)
+      if not string.match(ranks, '^[AKQJT98765432]*$') then return false end
+      count = count + #ranks
+      for i=1,#ranks do
+        local card = suit .. string.sub(ranks,i,i)
+        if seen[card] then return false end
+        seen[card] = true
+      end
+    end
+    if count ~= 13 then return false end
+  end
+  return true
+end
+local nowMs = tonumber(ARGV[2])
+local sampleCount = tonumber(ARGV[5])
+local valid = type(job['statisticalSeedId']) == 'string'
+  and string.match(job['statisticalSeedId'], '%S') and validHands(job['hands'])
+job['workerId'] = ARGV[1]
+job['updatedAtMs'] = nowMs
+job['updatedAt'] = ARGV[3]
+if not valid then
+  job['status'] = 'error'
+  job['error'] = 'priority-job-invalide'
+  local serialized = cjson.encode(job)
+  redis.call('LPOP', queueKey)
+  redis.call('SET', token, serialized, 'EX', ARGV[4])
+  return {'skip', token}
+end
+local descriptors = {token .. '::dd'}
+for i=0,sampleCount-1 do descriptors[#descriptors+1] = token .. '::sample:' .. i end
+job['status'] = 'processing'
+job['sampleCount'] = tonumber(job['sampleCount'] or 0)
+job['sharded'] = true
+job['shardedTaskCount'] = #descriptors
+job['startedAtMs'] = tonumber(job['startedAtMs'] or nowMs)
+local serialized = cjson.encode(job)
+redis.call('LPOP', queueKey)
+redis.call('SET', token, serialized, 'EX', ARGV[4])
+-- Compatibility with old workers finishing during rollout.
+redis.call('SET', token .. ':sharded:fanout', ARGV[1], 'EX', ARGV[4])
+-- Replaying existing descriptors is safe; per-sample claims/result hashes
+-- skip work already solved and allow missing checkpoints to be published.
+redis.call('RPUSH', queueKey, unpack(descriptors))
+return {'fanout', token, #descriptors}
+`;
+
+async function popOrFanout(workerId) {
+    const now = new Date();
+    return redisCommand([
+        'EVAL', POP_OR_FANOUT_LUA, '1', PRIORITY_QUEUE_KEY,
+        workerId, String(now.getTime()), now.toISOString(), String(PRIORITY_JOB_TTL_SECONDS), String(SAMPLE_COUNT)
+    ]);
 }
 
 async function processDdTask(jobKey, workerId) {
@@ -302,25 +380,26 @@ async function workerLoop(workerId) {
     let processed = 0;
     let emptyCount = 0;
     while (processed < PRIORITY_MAX_TASKS_PER_WORKER) {
-        const token = await redisCommand(['LPOP', PRIORITY_QUEUE_KEY]);
-        if (!token) {
+        const next = await popOrFanout(workerId);
+        if (!Array.isArray(next) || !next.length) {
             emptyCount++;
             if (emptyCount >= EMPTY_RETRIES) break;
             await sleep(EMPTY_RETRY_MS);
             continue;
         }
         emptyCount = 0;
-        const task = parseTaskToken(token);
+        if (next[0] === 'fanout' || next[0] === 'skip') {
+            processed++;
+            if (next[0] === 'fanout') parentPort && parentPort.postMessage({ type: 'fanout', count: Number(next[2] || 0), jobKey: next[1] });
+            continue;
+        }
+        const task = parseTaskToken(next[1]);
         try {
-            if (task.kind === 'descriptor') {
-                const count = await fanoutDescriptor(task.jobKey, workerId);
-                processed++;
-                parentPort && parentPort.postMessage({ type: 'fanout', count, jobKey: task.jobKey });
-            } else if (task.kind === 'dd') {
+            if (task.kind === 'dd') {
                 await processDdTask(task.jobKey, workerId); processed++;
             } else if (task.kind === 'sample') {
                 await processSampleTask(task.jobKey, task.sampleIndex, workerId); processed++;
-            }
+            } else { processed++; }
         } catch (err) {
             parentPort && parentPort.postMessage({ type: 'error', id: '', error: String(err && err.stack || err) });
             processed++;
