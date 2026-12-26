@@ -210,5 +210,5 @@ async function handler(req, res, requireRequestId = false) {
     }
 };
 
-module.exports = (req,res) => handler(req,res,false);
-module.exports.v2 = (req,res) => handler(req,res,true);
+// Vercel rewrite injecte la version dans la requête ; les clients V1 ne la fournissent pas.
+module.exports = (req,res) => handler(req,res,req.query?.reserveVersion === '2');

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/api/reserve-code-v2", "destination": "/api/reserve-code?reserveVersion=2" }
+  ]
+}

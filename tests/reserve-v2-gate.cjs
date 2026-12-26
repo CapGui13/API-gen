@@ -14,7 +14,11 @@ global.fetch=async(url,options)=>{
  else throw Error('unexpected command');
  return {ok:true,json:async()=>({result})};
 };
-const v1=require('../api/reserve-code.js'),v2=require('../api/reserve-code-v2.js');
+const v1=require('../api/reserve-code.js');
+const {rewrites}=require('../vercel.json');
+assert.deepEqual(rewrites,[{source:'/api/reserve-code-v2',destination:'/api/reserve-code?reserveVersion=2'}]);
+// Simulate the documented same-project rewrite's query injection.
+const v2=(req,res)=>v1({...req,query:{...req.query,reserveVersion:'2'}},res);
 async function post(handler,query={},headers={origin:'https://capgui13.github.io','x-real-ip':'192.0.2.1'},method='POST'){
  const out={headers:{}};await handler({method,query,headers},{setHeader(k,v){out.headers[k]=v},status(v){out.status=v;return this},json(v){out.body=v;return this},end(){return this}});return out;
 }
