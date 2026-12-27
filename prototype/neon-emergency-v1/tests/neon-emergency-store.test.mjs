@@ -32,6 +32,7 @@ try{
  malformed=structuredClone(state);malformed.hostWriteKey=a.hostWriteKey;await rejects(store.putHost(N,a.code,a,{state:malformed,expectedVersion:0}),400,'secret-in-state');
  malformed=structuredClone(state);malformed.deals[0].hidden={hostWriteKey:a.hostWriteKey};await rejects(store.putHost(N,a.code,a,{state:malformed,expectedVersion:0}),400,'secret-or-unsafe-key-in-state');await rejects(store.register(N,a.code,a,{participantId:123,reconnectSecret:secret}),400);await rejects(store.get(N,Number(a.code),a),400,'invalid-code');
  let v=await store.putHost(N,a.code,a,{state,expectedVersion:0});eq(v.version,1);eq(v.state,state);eq((await store.get(N,a.code,{accessKey:a.accessKey})).state,state);let oldv=v;now+=2000;let no=await store.putHost(N,a.code,a,{state,expectedVersion:1});eq(no.version,1);eq(no.updatedAt,oldv.updatedAt);ok(no.unchanged);
+ const transient={...state,savedAt:now};no=await store.putHost(N,a.code,a,{state:transient,expectedVersion:1});eq(no.version,1);eq(no.updatedAt,oldv.updatedAt);eq(no.state,state);ok(no.unchanged);
  const s1=structuredClone(state);s1.deals[0].auctionHistory=[{seat:'N',call:'1S'}];v=await store.putHost(N,a.code,a,{state:s1,expectedVersion:1});eq(v.version,2);const guest={accessKey:a.accessKey,participantId:pid,reconnectSecret:secret};
  const cp={expectedVersion:2,patch:{type:'call',boardIndex:0,seat:'E',call:'PASS'}};await rejects(store.patchGuest(N,a.code,{...guest,reconnectSecret:fake},cp),403);await rejects(store.patchGuest(N,a.code,{...guest,participantId:pid2,reconnectSecret:secret2},cp),403);await rejects(store.patchGuest(N,a.code,guest,{...cp,patch:{...cp.patch,call:'1C'}}),400);await rejects(store.patchGuest(N,a.code,guest,{...cp,patch:{...cp.patch,seat:'S'}}),403);await rejects(store.patchGuest(N,a.code,guest,{...cp,patch:{...cp.patch,hands:{}}}),400);await rejects(store.patchGuest(N,a.code,guest,{...cp,patch:{...cp.patch,boardIndex:1}}),400);await rejects(store.patchGuest(N,a.code,guest,{...cp,expectedVersion:1}),409);
  // Two simultaneous guest actions: exactly one commits, second returns actual 409.
@@ -51,12 +52,27 @@ try{
  // Rate limit, replay idempotence doesn't consume another unit, no failed requests allocate room.
  now+=61_000;const limited=createEmergencyStore({pool:app,replayKey,clock:()=>now,randomCode:()=>String(next++),clientLimit:3,globalLimit:5});const l1=await limited.reserve(N,{subject:'limited',requestId:rid(201)});await limited.reserve(N,{subject:'limited',requestId:rid(202)});await limited.reserve(N,{subject:'limited',requestId:rid(203)});eq(await limited.reserve(N,{subject:'limited',requestId:rid(201)}),l1);await rejects(limited.reserve(N,{subject:'limited',requestId:rid(204)}),429);await limited.reserve(N,{subject:'other',requestId:rid(205)});await limited.reserve(N,{subject:'third',requestId:rid(206)});await rejects(limited.reserve(N,{subject:'fourth',requestId:rid(207)}),429);
  const counters=(await owner.query('SELECT subject_hash,count FROM play_emergency_v1.rate_buckets WHERE namespace=$1 AND minute_bucket=$2',[N,Math.floor(now/60000)])).rows;eq(counters.find(x=>x.subject_hash==='GLOBAL').count,5);eq((await owner.query('SELECT value FROM legacy_test.sentinel')).rows[0].value,'untouched');
+ // Existing endpoint entry points, default legacy preflight preserved; explicit
+ // namespace fails closed without flag, before production provider configuration.
+ const oldEnv=process.env.PLAY_NEON_CONTINGENCY_ENABLED;delete process.env.PLAY_NEON_CONTINGENCY_ENABLED;
+ const response=()=>({code:null,data:null,headers:{},setHeader(k,v){this.headers[k]=v;},status(n){this.code=n;return this;},json(x){this.data=x;},end(){}});
+ for(const endpoint of ['reserve-code','session']){
+  const handler=require('../../../api/'+endpoint+'.js');
+  let r=response();await handler({method:'OPTIONS',headers:{origin:'https://capgui13.github.io'},query:{}},r);eq(r.code,204);
+  r=response();await handler({method:'POST',headers:{origin:'https://capgui13.github.io'},query:{namespace:B}},r);eq(r.code,503);eq(r.data.error,'contingency-disabled');
+  r=response();await handler({method:'POST',headers:{origin:'https://capgui13.github.io'},query:{namespace:'unknown'}},r);eq(r.code,400);
+ }
+ if(oldEnv!==undefined)process.env.PLAY_NEON_CONTINGENCY_ENABLED=oldEnv;
  // HTTP transport with real store, simulated trusted address supplied by test fixture.
  const {makeRouter}=require('../../../lib/neon-contingency-http.js');
  let enabled=false, legacy=0, storageCalls=0;
+ const browserProof=process.env.PLAY_NEON_V19_REPO&&process.env.PLAY_NEON_BROWSER_DEPS?await import('./v19-browser-proof.mjs'):null;
+ const fixtureFiles=browserProof?browserProof.v19FixtureFiles(process.env.PLAY_NEON_V19_REPO):null;
  const router=makeRouter({enabled:()=>enabled,storeProvider:()=>{storageCalls++;return store;},subjectProvider:()=> 'loopback-test-subject',allowedOrigins:new Set(['https://capgui13.github.io'])});
  httpServer=http.createServer(async(req,res)=>{
-  const u=new URL(req.url,'http://127.0.0.1');req.query=Object.fromEntries(u.searchParams);
+  const u=new URL(req.url,'http://127.0.0.1');
+  const file=fixtureFiles?.get(u.pathname);if(file){res.setHeader('Content-Type',file[0]);res.end(file[1]);return;}
+  req.query=Object.fromEntries(u.searchParams);
   let raw='';for await(const chunk of req)raw+=chunk;
   req.body=raw;
   res.status=n=>{res.statusCode=n;return res;};res.json=x=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify(x));};
@@ -93,6 +109,7 @@ try{
  eq((await call('POST',root,host,{action:'navigation-presence',code:room.code})).status,501);
  eq((await call('POST',root,host,{action:'rotate-room-capabilities',code:room.code})).status,501);
  eq(legacy,1);eq((await owner.query('SELECT value FROM legacy_test.sentinel')).rows[0].value,'untouched');
+ if(browserProof)await browserProof.runV19Proof(base,stateFor);
  console.log('HTTP transport: namespace gate, CORS, idempotency, host/guest CAS, rejected unsupported operations, legacy sentinel unchanged');
- console.log(JSON.stringify({ok:true,checks,nativePG:true,concurrentReplay:20,concurrentSameCodeDistinctRequests:10,concurrentGuestCAS:2,concurrentHostGuestCAS:2,oldStorageSentinel:'untouched',schema:'play_emergency_v1',externalServices:0,notes:'temporary local PG; no HTTP routes/Pusher/TURN/production; no secrets emitted'}));
+ console.log(JSON.stringify({ok:true,checks,nativePG:true,concurrentReplay:20,concurrentSameCodeDistinctRequests:10,concurrentGuestCAS:2,concurrentHostGuestCAS:2,oldStorageSentinel:'untouched',schema:'play_emergency_v1',externalServices:0,notes:'temporary local PG and loopback HTTP; no Pusher/TURN/production; no secrets emitted'}));
 }catch(e){console.error('TEST FAILED',e?.message||'postgres startup failure');process.exitCode=1;}finally{closing=true;if(httpServer)await new Promise(r=>httpServer.close(r));if(app)await app.end();if(owner)await owner.end();await new Promise(r=>setTimeout(r,150));if(pgProcess&&pgProcess.exitCode===null){pgProcess.kill('SIGINT');await once(pgProcess,'exit').catch(()=>{});}fs.rmSync(dir,{recursive:true,force:true});}

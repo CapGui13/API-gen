@@ -1,0 +1,4 @@
+native server PostgreSQL 19.0 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit
+{"v19BrowserProof":true,"checks":22,"localRequests":28,"externalRequests":0,"source":"45b9b4e62b96581a95e8bd665090f7152ae36f5d","browser":"158.0.8127.0","note":"two isolated contexts; storage transport only, no graphical PLAY or WebRTC/Pusher/TURN"}
+HTTP transport: namespace gate, CORS, idempotency, host/guest CAS, rejected unsupported operations, legacy sentinel unchanged
+{"ok":true,"checks":136,"nativePG":true,"concurrentReplay":20,"concurrentSameCodeDistinctRequests":10,"concurrentGuestCAS":2,"concurrentHostGuestCAS":2,"oldStorageSentinel":"untouched","schema":"play_emergency_v1","externalServices":0,"notes":"temporary local PG and loopback HTTP; no Pusher/TURN/production; no secrets emitted"}

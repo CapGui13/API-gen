@@ -31,6 +31,9 @@ function snapshot(state,code){
  return q;
 }
 const payload=r=>({version:r.version,updatedAt:new Date(r.updated_at).getTime(),state:r.state});
+// V19 emits a new local savedAt for every serialization. Treat it as metadata,
+// not a business mutation, without altering the stored snapshot of a genuine write.
+const sameStateIgnoringSavedAt=(a,b)=>{if(!a||!b)return false;const {savedAt:_a,...x}=a,{savedAt:_b,...y}=b;return isDeepStrictEqual(x,y);};
 function createEmergencyStore({pool,replayKey,clock=()=>Date.now(),randomCode=()=>String(crypto.randomInt(1000,10000)),clientLimit=20,globalLimit=300}={}){
  if(!pool||typeof pool.connect!=='function'||!Buffer.isBuffer(replayKey)||replayKey.length!==32)throw Error('isolated DB pool and 32-byte replay key required');
  const schema='play_emergency_v1',derive=label=>Buffer.from(crypto.hkdfSync('sha256',replayKey,Buffer.from('play-neon-emergency-v1'),Buffer.from(label),32)),cipherKey=derive('reservation-replay-aes'),subjectKey=derive('trusted-subject-hmac'),subjectHash=v=>crypto.createHmac('sha256',subjectKey).update(v).digest('hex');
@@ -79,7 +82,7 @@ function createEmergencyStore({pool,replayKey,clock=()=>Date.now(),randomCode=()
  function expect(r,v){if(!Number.isInteger(v)||v<0)bad(400,'expected-version-required');if(v!==r.version)bad(409,'version-conflict',payload(r));}
  async function putHost(n,code,auth,{state,expectedVersion}){check(n,code);const q=snapshot(state,code);return tx(async c=>{const now=currentTime(),r=await lockSlot(c,n,code,now,auth);hostAuth(r,auth);expect(r,expectedVersion);
   const guests=[...new Set(SEATS.map(s=>q.seatAssignment[s]).filter(s=>s&&s!=='host'))];for(const g of guests){const registered=await c.query(`SELECT 1 FROM ${schema}.participants WHERE room_id=$1 AND participant_id=$2 AND expires_at>$3`,[r.id,g,now]);if(!registered.rowCount)bad(403,'unregistered-assigned-participant');}
-  if(r.state&&isDeepStrictEqual(r.state,q))return {...payload(r),unchanged:true};return write(c,r,q,now);});}
+  if(r.state&&sameStateIgnoringSavedAt(r.state,q))return {...payload(r),unchanged:true};return write(c,r,q,now);});}
  async function patchGuest(n,code,auth,{expectedVersion,patch}){check(n,code);if(typeof auth?.participantId!=='string'||typeof auth?.reconnectSecret!=='string'||!PID.test(auth.participantId)||!SECRET.test(auth.reconnectSecret))bad(403,'participant-auth-required');return tx(async c=>{const now=currentTime(),r=await lockSlot(c,n,code,now,auth);const person=(await c.query(`SELECT reconnect_hash FROM ${schema}.participants WHERE room_id=$1 AND participant_id=$2 AND expires_at>$3`,[r.id,auth.participantId,now])).rows[0];if(!person||!sec(auth.reconnectSecret,person.reconnect_hash))bad(403,'participant-auth-invalid');if(r.status!=='started')bad(404,'session-not-started');expect(r,expectedVersion);
   // Deliberately narrow live contingency: only one legal call, on current board,
   // by a registered actor seated in the expected position. No guest state snapshot,
