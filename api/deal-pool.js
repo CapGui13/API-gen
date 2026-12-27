@@ -155,27 +155,73 @@ local function matches(rec)
   return true
 end
 
-for i = 1, scanLimit do
-  if #acceptedIds >= wanted then break end
-  local id = redis.call('LPOP', readyKey)
-  if not id then break end
-  local raw = redis.call('HGET', dataKey, id)
-  if raw then
-    local ok, rec = pcall(cjson.decode, raw)
-    if ok and matches(rec) then
-      table.insert(acceptedIds, id)
-      table.insert(acceptedRaw, raw)
-    else
-      redis.call('RPUSH', readyKey, id)
-    end
+-- Redis charges each redis.call inside EVAL. Preserve the exact scan order,
+-- missing-record removal, rotation of nonmatches and all-or-nothing selection,
+-- but read in bounded batches and mutate the inspected prefix only once.
+local READ_BATCH = 16
+local PUSH_BATCH = 128
+local rejected = {}
+local function acceptRaw(id, raw)
+  if not raw then return end -- old behavior: silently drop stale list ids
+  local ok, rec = pcall(cjson.decode, raw)
+  if ok and matches(rec) then
+    table.insert(acceptedIds, id)
+    table.insert(acceptedRaw, raw)
+  else
+    table.insert(rejected, id)
   end
 end
 
+-- Ordinary one-deal requests keep the original path for the first four
+-- candidates (no extra command). A rarer long miss uses the bulk scan.
+if wanted == 1 then
+  local fastScan = math.min(scanLimit, 4)
+  for i = 1, fastScan do
+    local id = redis.call('LPOP', readyKey)
+    if not id then return {} end
+    acceptRaw(id, redis.call('HGET', dataKey, id))
+    if #acceptedIds == 1 then
+      redis.call('HDEL', dataKey, id)
+      return acceptedRaw
+    end
+    if #rejected > 0 then redis.call('RPUSH', readyKey, rejected[1]); rejected = {} end
+  end
+  scanLimit = scanLimit - fastScan
+end
+
+local processed = 0
+while processed < scanLimit and #acceptedIds < wanted do
+  -- First chunk reads only the needed number (up to 16). After a miss, read
+  -- a full bounded chunk to amortize scanning without holding the entire pool.
+  local n = math.min(scanLimit - processed, READ_BATCH)
+  if processed == 0 and wanted > 1 then n = math.min(n, wanted) end
+  local ids = redis.call('LRANGE', readyKey, processed, processed + n - 1)
+  if #ids == 0 then break end
+  local raws = redis.call('HMGET', dataKey, unpack(ids))
+  for i, id in ipairs(ids) do
+    if #acceptedIds >= wanted then break end
+    acceptRaw(id, raws[i])
+    processed = processed + 1
+  end
+end
+
+-- Atomic within this Lua invocation: uninspected ids remain at the head,
+-- rejected ids rotate to the tail in order, and accepted ids are restored only
+-- if the whole requested batch cannot be supplied (exactly as in V3).
+if processed > 0 then redis.call('LTRIM', readyKey, processed, -1) end
+local function appendAll(ids)
+  for start = 1, #ids, PUSH_BATCH do
+    local chunk = {}
+    for i = start, math.min(#ids, start + PUSH_BATCH - 1) do chunk[#chunk + 1] = ids[i] end
+    redis.call('RPUSH', readyKey, unpack(chunk))
+  end
+end
+appendAll(rejected)
 if #acceptedIds < wanted then
-  for _, id in ipairs(acceptedIds) do redis.call('RPUSH', readyKey, id) end
+  appendAll(acceptedIds)
   return {}
 end
-for _, id in ipairs(acceptedIds) do redis.call('HDEL', dataKey, id) end
+if #acceptedIds > 0 then redis.call('HDEL', dataKey, unpack(acceptedIds)) end
 return acceptedRaw
 `;
 
