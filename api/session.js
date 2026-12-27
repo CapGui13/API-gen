@@ -180,8 +180,12 @@ async function authorizeHostWriteRequest(req, res, code) {
         res.status(401).json({ error: 'session-host-write-required' });
         return false;
     }
+    // One Redis command for the two durable credentials. The fallback retains
+    // the original GET semantics (including fail-closed wrong-type errors).
+    const [durableAccess, durableWrite] = await redisCommand(['MGET', accessKeyFor(code), hostWriteKeyFor(code)]);
     const [storedAccess, storedWrite] = await Promise.all([
-        readStoredAccessKey(code), readStoredHostWriteKey(code)
+        durableAccess ? String(durableAccess) : readStoredAccessKey(code),
+        durableWrite ? String(durableWrite) : readStoredHostWriteKey(code)
     ]);
     if (!storedAccess || !storedWrite || !safeTextEqual(storedAccess, accessKey) || !safeTextEqual(storedWrite, writeKey)) {
         res.status(403).json({ error: 'session-host-write-invalid' });
@@ -198,16 +202,21 @@ async function authorizeParticipantWrite(req, res, code) {
         res.status(401).json({ error: 'session-auth-required' });
         return null;
     }
-    const storedAccess = await readStoredAccessKey(code);
+    const validParticipant = MODERN_GUEST_ID_RE.test(participantId) && RECONNECT_SECRET_RE.test(reconnectSecret);
+    // Only syntactically valid identities enter the joint lookup. Never read a
+    // room snapshot before verifying the same credentials as the old path.
+    const [durableAccess, cachedHash] = validParticipant
+        ? await redisCommand(['MGET', accessKeyFor(code), participantAuthKeyFor(code, participantId)]) : [null, null];
+    const storedAccess = durableAccess ? String(durableAccess) : await readStoredAccessKey(code);
     if (!storedAccess || !safeTextEqual(storedAccess, accessKey)) {
         res.status(403).json({ error: 'session-auth-invalid' });
         return null;
     }
-    if (!MODERN_GUEST_ID_RE.test(participantId) || !RECONNECT_SECRET_RE.test(reconnectSecret)) {
+    if (!validParticipant) {
         res.status(403).json({ error: 'participant-auth-invalid' });
         return null;
     }
-    const storedHash = await redisCommand(['GET', participantAuthKeyFor(code, participantId)]);
+    const storedHash = cachedHash || await redisCommand(['GET', participantAuthKeyFor(code, participantId)]);
     const presentedHash = hashReconnectSecret(reconnectSecret);
     if (!storedHash || !safeTextEqual(String(storedHash), presentedHash)) {
         res.status(403).json({ error: 'participant-auth-invalid' });
@@ -234,11 +243,19 @@ async function authorizeReadRequest(req, res, code) {
 // la capacité de lecture de salle ET une capacité d'écriture host qui n'est jamais
 // transmise aux invités. Les deux réservations sont promues atomiquement au premier PUT.
 const SESSION_CAS_LUA = ARCHIVE_LUA + `\n
-local raw = redis.call('GET', KEYS[1])
-local durableAccess = redis.call('GET', KEYS[3])
-local reservedAccess = redis.call('GET', KEYS[2])
-local durableWrite = redis.call('GET', KEYS[5])
-local reservedWrite = redis.call('GET', KEYS[4])
+-- Group the three authoritative strings. GET on a missing value retains
+-- fail-closed behavior if a key has an unexpected non-string type (MGET returns nil).
+local current = redis.call('MGET', KEYS[1], KEYS[3], KEYS[5])
+local raw = current[1] or redis.call('GET', KEYS[1])
+local durableAccess = current[2] or redis.call('GET', KEYS[3])
+local durableWrite = current[3] or redis.call('GET', KEYS[5])
+local reservedAccess, reservedWrite = false, false
+-- Reservations are required only for the first snapshot; existing snapshots
+-- authenticate exclusively against the durable capabilities, as before.
+if not raw then
+  reservedAccess = redis.call('GET', KEYS[2])
+  reservedWrite = redis.call('GET', KEYS[4])
+end
 local providedAccess = ARGV[5]
 local providedWrite = ARGV[6]
 
@@ -278,12 +295,12 @@ local payload = '{"version":' .. tostring(newVersion)
 redis.call('SET', KEYS[1], payload, 'EX', ttl)
 redis.call('SET', KEYS[3], providedAccess, 'EX', ttl)
 redis.call('SET', KEYS[5], providedWrite, 'EX', ttl)
-redis.call('DEL', KEYS[2])
-redis.call('DEL', KEYS[4])
+redis.call('DEL', KEYS[2], KEYS[4])
 -- Analytics must never reject a valid session write.
 local archiveOK, archiveResult = pcall(function()
-  if raw and not redis.call('GET','bridge-play-history:pointer:' .. ARGV[7]) then archivePlaySnapshot(ARGV[7],raw,false,true) end
-  return archivePlaySnapshot(ARGV[7],payload,currentVersion == 0,currentVersion > 0)
+  local pointer = raw and redis.call('GET','bridge-play-history:pointer:' .. ARGV[7]) or false
+  if raw and not pointer then archivePlaySnapshot(ARGV[7],raw,false,true) end
+  return archivePlaySnapshot(ARGV[7],payload,currentVersion == 0,currentVersion > 0,pointer)
 end)
 return {1, tostring(newVersion), updatedAt, payload, archiveOK and archiveResult == 1 and 1 or 0}
 `;
@@ -313,8 +330,9 @@ async function atomicWriteSession(code, state, expectedVersion, updatedAt, acces
 // Écriture restreinte d'un participant authentifié. Le serveur construit lui-même le
 // prochain snapshot ; ce script ne fait ensuite que le CAS version + capacité de salle.
 const PARTICIPANT_CAS_LUA = ARCHIVE_LUA + `\n
-local raw = redis.call('GET', KEYS[1])
-local durableAccess = redis.call('GET', KEYS[2])
+local current = redis.call('MGET', KEYS[1], KEYS[2])
+local raw = current[1] or redis.call('GET', KEYS[1])
+local durableAccess = current[2] or redis.call('GET', KEYS[2])
 if not durableAccess or durableAccess ~= ARGV[5] then return {-2, raw or ''} end
 if not raw then return {-4, ''} end
 local ok, decoded = pcall(cjson.decode, raw)
@@ -325,10 +343,11 @@ local payload = '{"version":' .. tostring(newVersion)
   .. ',"updatedAt":' .. ARGV[2] .. ',"state":' .. ARGV[3] .. '}'
 redis.call('SET', KEYS[1], payload, 'EX', ARGV[4])
 redis.call('EXPIRE', KEYS[2], ARGV[4])
-if redis.call('EXISTS', KEYS[3]) == 1 then redis.call('EXPIRE', KEYS[3], ARGV[4]) end
+redis.call('EXPIRE', KEYS[3], ARGV[4])
 local archiveOK, archiveResult = pcall(function()
-  if not redis.call('GET','bridge-play-history:pointer:' .. ARGV[6]) then archivePlaySnapshot(ARGV[6],raw,false,true) end
-  return archivePlaySnapshot(ARGV[6],payload,false,true)
+  local pointer = redis.call('GET','bridge-play-history:pointer:' .. ARGV[6])
+  if not pointer then archivePlaySnapshot(ARGV[6],raw,false,true) end
+  return archivePlaySnapshot(ARGV[6],payload,false,true,pointer)
 end)
 return {1, tostring(newVersion), ARGV[2], payload, archiveOK and archiveResult == 1 and 1 or 0}
 `;
