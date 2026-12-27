@@ -3,7 +3,7 @@ const require=createRequire(import.meta.url),deps=createRequire(process.env.PLAY
 const port=await new Promise((resolve,reject)=>{const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});s.on('error',reject);});const dir=fs.mkdtempSync(path.join(os.tmpdir(),'play-neon-local-'));const ownerPass=crypto.randomBytes(24).toString('hex'),appPass=crypto.randomBytes(24).toString('hex');
 const nativeBin=process.env.PLAY_NEON_PG_BIN||path.join(path.dirname(deps.resolve('embedded-postgres')),'../../@embedded-postgres/linux-x64/native/bin');
 // Use native binaries directly, not the package's automatic process exit hooks.
-let owner,app,pgProcess,httpServer,closing=false;let checks=0;
+let owner,app,pgProcess,httpServer,graphicalRelay,closing=false;let checks=0;
 async function startNative(){const data=path.join(dir,'db'),pw=path.join(dir,'pw');fs.writeFileSync(pw,ownerPass+'\n',{mode:0o600});const init=spawnSync(path.join(nativeBin,'initdb'),['-D',data,'--auth=scram-sha-256','--username=postgres','--pwfile='+pw,'--locale=C'],{encoding:'utf8',env:{...process.env,LC_ALL:'C'}});fs.unlinkSync(pw);if(init.status!==0)throw Error('native initdb failed: '+String(init.stderr).slice(0,200));pgProcess=spawn(path.join(nativeBin,'postgres'),['-D',data,'-p',String(port),'-c','listen_addresses=127.0.0.1','-c','unix_socket_directories='],{env:{...process.env,LC_ALL:'C'},stdio:['ignore','ignore','pipe']});await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('PostgreSQL startup timeout')),15000);pgProcess.once('exit',code=>{clearTimeout(timer);reject(Error('PostgreSQL early exit: '+code));});pgProcess.stderr.on('data',d=>{if(String(d).includes('database system is ready to accept connections')){clearTimeout(timer);resolve();}});});}
 const ok=(x,msg)=>{assert(x,msg);checks++;};const eq=(a,b)=>{assert.deepEqual(a,b);checks++;};const rejects=async(p,status,code)=>{await assert.rejects(p,e=>e.status===status&&(!code||e.code===code),code);checks++;};
 const N='neon-normal-v1',B='neon-beta-v1',rid=i=>'request_id_'+String(i).padStart(16,'0'),pid='p_'+ 'a'.repeat(30),pid2='p_'+ 'b'.repeat(30),secret='s_'+ 'c'.repeat(48),secret2='s_'+ 'd'.repeat(48),fake='s_'+ 'e'.repeat(48);let now=Date.now();const replayKey=crypto.randomBytes(32);let next=4500;
@@ -68,9 +68,12 @@ try{
  let enabled=false, legacy=0, storageCalls=0;
  const browserProof=process.env.PLAY_NEON_V19_REPO&&process.env.PLAY_NEON_BROWSER_DEPS?await import('./v19-browser-proof.mjs'):null;
  const fixtureFiles=browserProof?browserProof.v19FixtureFiles(process.env.PLAY_NEON_V19_REPO):null;
+ const graphicalProof=process.env.PLAY_NEON_GRAPHICAL_ROOT&&browserProof?await import('./v19-graphical-proof.mjs'):null;
+ const graphicalAssets=graphicalProof?graphicalProof.graphicalAssets(process.env.PLAY_NEON_V19_REPO,process.env.PLAY_NEON_GRAPHICAL_ROOT):null;
  const router=makeRouter({enabled:()=>enabled,storeProvider:()=>{storageCalls++;return store;},subjectProvider:()=> 'loopback-test-subject',allowedOrigins:new Set(['https://capgui13.github.io'])});
  httpServer=http.createServer(async(req,res)=>{
   const u=new URL(req.url,'http://127.0.0.1');
+  if(graphicalAssets?.(u.pathname,res))return;
   const file=fixtureFiles?.get(u.pathname);if(file){res.setHeader('Content-Type',file[0]);res.end(file[1]);return;}
   req.query=Object.fromEntries(u.searchParams);
   let raw='';for await(const chunk of req)raw+=chunk;
@@ -80,6 +83,7 @@ try{
  });
  await new Promise(resolve=>httpServer.listen(0,'127.0.0.1',resolve));
  const base='http://127.0.0.1:'+httpServer.address().port;
+ if(graphicalProof)graphicalRelay=graphicalProof.attachMockRelay(httpServer);
  const call=async(method,path,headers={},data)=>{const r=await fetch(base+path,{method,headers:{...(data?{'content-type':'application/json'}:{}),...headers},...(data?{body:JSON.stringify(data)}:{})});return {status:r.status,headers:r.headers,body:await r.json().catch(()=>null)};};
  const root='/api/session?namespace='+B, reserve='/api/reserve-code?namespace='+B+'&requestId='+'b'.repeat(32);
  eq((await call('POST','/api/reserve-code')).status,418);eq(legacy,1);
@@ -97,7 +101,7 @@ try{
  eq((await call('POST',root,host,{action:'register-participant',code:room.code,participantId:pid2,reconnectSecret:secret2})).status,200);
  const snapshot=stateFor(room.code);
  eq((await call('PUT',url,visitor,{state:snapshot,expectedVersion:0})).status,403);
- eq((await call('PUT',url,host,{state:snapshot,expectedVersion:0})).body.version,1);
+ const writeAck=await call('PUT',url,host,{state:snapshot,expectedVersion:0});eq(writeAck.body.version,1);eq('state' in writeAck.body,false);
  eq((await call('GET',url,visitor)).body.state,snapshot);
  eq((await call('GET',url)).status,401);eq((await call('GET',url.replace(B,N),visitor)).status,403);
  const httpNext=structuredClone(snapshot);httpNext.deals[0].auctionHistory=[{seat:'N',call:'1S'}];
@@ -110,6 +114,7 @@ try{
  eq((await call('POST',root,host,{action:'rotate-room-capabilities',code:room.code})).status,501);
  eq(legacy,1);eq((await owner.query('SELECT value FROM legacy_test.sentinel')).rows[0].value,'untouched');
  if(browserProof)await browserProof.runV19Proof(base,stateFor);
+ if(graphicalProof)await graphicalProof.runGraphicalProof(base,graphicalRelay);
  console.log('HTTP transport: namespace gate, CORS, idempotency, host/guest CAS, rejected unsupported operations, legacy sentinel unchanged');
  console.log(JSON.stringify({ok:true,checks,nativePG:true,concurrentReplay:20,concurrentSameCodeDistinctRequests:10,concurrentGuestCAS:2,concurrentHostGuestCAS:2,oldStorageSentinel:'untouched',schema:'play_emergency_v1',externalServices:0,notes:'temporary local PG and loopback HTTP; no Pusher/TURN/production; no secrets emitted'}));
-}catch(e){console.error('TEST FAILED',e?.message||'postgres startup failure');process.exitCode=1;}finally{closing=true;if(httpServer)await new Promise(r=>httpServer.close(r));if(app)await app.end();if(owner)await owner.end();await new Promise(r=>setTimeout(r,150));if(pgProcess&&pgProcess.exitCode===null){pgProcess.kill('SIGINT');await once(pgProcess,'exit').catch(()=>{});}fs.rmSync(dir,{recursive:true,force:true});}
+}catch(e){console.error('TEST FAILED',e?.message||'postgres startup failure');process.exitCode=1;}finally{closing=true;if(graphicalRelay)graphicalRelay.close();if(httpServer)await new Promise(r=>httpServer.close(r));if(app)await app.end();if(owner)await owner.end();await new Promise(r=>setTimeout(r,150));if(pgProcess&&pgProcess.exitCode===null){pgProcess.kill('SIGINT');await once(pgProcess,'exit').catch(()=>{});}fs.rmSync(dir,{recursive:true,force:true});}
