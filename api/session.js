@@ -847,6 +847,7 @@ async function exchangeNavigationPresence(req,res,body) {
 }
 
 module.exports = async (req, res) => {
+    if (await require('../lib/neon-contingency-http').route('session',req,res)) return;
     if (!applyCors(req, res)) {
         res.status(403).json({ error: 'origin-not-allowed' });
         return;

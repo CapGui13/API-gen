@@ -211,4 +211,7 @@ async function handler(req, res, requireRequestId = false) {
 };
 
 // Vercel rewrite injecte la version dans la requête ; les clients V1 ne la fournissent pas.
-module.exports = (req,res) => handler(req,res,req.query?.reserveVersion === '2');
+module.exports = async (req,res) => {
+    if (await require('../lib/neon-contingency-http').route('reserve',req,res)) return;
+    return handler(req,res,req.query?.reserveVersion === '2');
+};
