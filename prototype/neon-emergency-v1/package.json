@@ -1,0 +1,8 @@
+{
+  "name": "play-neon-emergency-prototype",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Offline only authenticated new-room storage prototype; not an API deployment",
+  "scripts": { "test": "node tests/neon-emergency-store.test.mjs" },
+  "devDependencies": { "embedded-postgres": "19.0.0-beta.20", "pg": "8.23.1" }
+}
