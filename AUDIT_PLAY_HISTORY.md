@@ -1,0 +1,7 @@
+# Historique PLAY — réduction des aller-retours Redis
+
+Le 30/12, un appel de production à l'historique a répondu 503 (`history-unavailable`). La cause exacte n'a pas été confirmée (journaux indisponibles). La lecture précédente effectuait 3–4 requêtes REST Redis séquentielles, auxquelles le client ajoutait auparavant un import même lorsqu'il était déjà terminé.
+
+Le nouveau `LIST_LUA` exécute la même purge de rétention, pagination et lecture des enregistrements + statut d'import de façon atomique, en **un** appel REST. Aucune modification du schéma, de la conservation, du suivi d'enchères, des règles d'accès, du masquage des identifiants différés ou des fonctions de sauvegarde. Un import terminé est confirmé par un simple GET sans verrou. Un 503 conserve le même corps public et indique un délai de réessai de deux secondes. Le journal distingue lecture/import et timeout sans inclure les données ni les erreurs brutes. Cette modification réduit les points de panne/aller-retours ; elle ne garantit pas la disponibilité du fournisseur Redis ni une baisse équivalente de facturation.
+
+Validation hors production : Redis 7.2.7 réel derrière une passerelle REST locale, 32 comparatifs de pages (vide, limites 99/100/101/201, enregistrements manquants et expirés, import terminé ou non), un aller-retour REST pour chaque page, projection publique et 503 vérifiés, migration terminée et reprise vérifiées ; 26 comparatifs d'autorisation, 23 comparatifs CAS/état/TTL, 10 courses concurrentes, audit API lot4. Aucune opération sur la base de production.

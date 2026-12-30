@@ -18,6 +18,7 @@ module.exports=async function(req,res) {
     res.setHeader('Access-Control-Allow-Methods','GET, OPTIONS');
     if (req.method==='OPTIONS') return res.status(204).end();
     if (req.method!=='GET') return res.status(405).json({error:'method-not-allowed'});
+    const operation=req.query.bootstrap==='1'?'bootstrap':'list';
     try {
         // Idempotent one-time migration, does not expose any data or counts.
         if (req.query.bootstrap==='1') return res.status(200).json(await bootstrap());
@@ -26,7 +27,9 @@ module.exports=async function(req,res) {
         const result=await listHistory(offset);
         return res.status(200).json({...result,rooms:result.rooms.map(publicRoom)});
     } catch (e) {
-        console.warn('[play-history] operation failed');
+        // Diagnostic minimal, no credentials, room IDs, data or raw exception.
+        console.warn('[play-history] '+operation+' failed: '+(e?.name==='TimeoutError'||e?.name==='AbortError'?'timeout':'upstream-or-invalid-response'));
+        res.setHeader('Retry-After','2');
         return res.status(503).json({error:'history-unavailable'});
     }
 };
